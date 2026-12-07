@@ -10,100 +10,11 @@ if (session_status() === PHP_SESSION_NONE) {
 }
 
 require_once __DIR__ . '/admin/db_connect.php';
+require_once __DIR__ . '/database/importer.php';
 
 $sqlFilePath = __DIR__ . '/database/jewelry_db.sql';
 $sqlExists = is_file($sqlFilePath);
 $expectedTables = ['cart', 'categories', 'colours', 'orders', 'order_items', 'products', 'sizes', 'users'];
-
-/**
- * Split SQL dump into executable statements safely without breaking on semicolons inside quotes.
- */
-function parse_sql_statements(string $sql): array {
-    $statements = [];
-    $buffer = '';
-    $len = strlen($sql);
-    $inSingleQuote = false;
-    $inDoubleQuote = false;
-    $inLineComment = false;
-    $inBlockComment = false;
-
-    for ($i = 0; $i < $len; $i++) {
-        $ch = $sql[$i];
-        $next = ($i + 1 < $len) ? $sql[$i + 1] : '';
-
-        if ($inLineComment) {
-            if ($ch === "\n") {
-                $inLineComment = false;
-            }
-            continue;
-        }
-
-        if ($inBlockComment) {
-            if ($ch === '*' && $next === '/') {
-                $inBlockComment = false;
-                $i++;
-            }
-            continue;
-        }
-
-        if (!$inSingleQuote && !$inDoubleQuote) {
-            if ($ch === '-' && $next === '-' && (($i + 2 < $len && ($sql[$i + 2] === ' ' || $sql[$i + 2] === "\t" || $sql[$i + 2] === "\r" || $sql[$i + 2] === "\n")) || $i + 2 === $len)) {
-                $inLineComment = true;
-                $i++;
-                continue;
-            }
-            if ($ch === '#') {
-                $inLineComment = true;
-                continue;
-            }
-            if ($ch === '/' && $next === '*') {
-                $inBlockComment = true;
-                $i++;
-                continue;
-            }
-        }
-
-        if ($ch === "'" && !$inDoubleQuote) {
-            $bsCount = 0;
-            for ($j = $i - 1; $j >= 0 && $sql[$j] === '\\'; $j--) {
-                $bsCount++;
-            }
-            if ($bsCount % 2 === 0) {
-                if ($inSingleQuote && $next === "'") {
-                    $buffer .= "''";
-                    $i++;
-                    continue;
-                }
-                $inSingleQuote = !$inSingleQuote;
-            }
-        } elseif ($ch === '"' && !$inSingleQuote) {
-            $bsCount = 0;
-            for ($j = $i - 1; $j >= 0 && $sql[$j] === '\\'; $j--) {
-                $bsCount++;
-            }
-            if ($bsCount % 2 === 0) {
-                $inDoubleQuote = !$inDoubleQuote;
-            }
-        }
-
-        if ($ch === ';' && !$inSingleQuote && !$inDoubleQuote) {
-            $trimmed = trim($buffer);
-            if ($trimmed !== '') {
-                $statements[] = $trimmed;
-            }
-            $buffer = '';
-        } else {
-            $buffer .= $ch;
-        }
-    }
-
-    $trimmed = trim($buffer);
-    if ($trimmed !== '') {
-        $statements[] = $trimmed;
-    }
-
-    return $statements;
-}
 
 function get_server_databases(?mysqli $serverConn): array {
     $dbs = [];
@@ -195,7 +106,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     } elseif (!$serverReachable) {
         $errors[] = 'Cannot connect to MySQL server: ' . ($dbInstance->getLastError() ?: 'Unknown error');
     } else {
-        // Step A: Create database if requested or if importing into a not-yet-created DB
         if ($postAction === 'create_db' || $postAction === 'create_and_import' || $postAction === 'import_db') {
             $safeDb = $serverConn->real_escape_string($targetDb);
             $createOk = @$serverConn->query("CREATE DATABASE IF NOT EXISTS `{$safeDb}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
@@ -214,52 +124,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             }
         }
 
-        // Step B: Import schema if requested
         if (count($errors) === 0 && ($postAction === 'import_db' || $postAction === 'create_and_import')) {
-            if (!$sqlExists) {
-                $errors[] = 'SQL dump file not found at database/jewelry_db.sql.';
-            } else {
-                $rawSql = file_get_contents($sqlFilePath);
-                if ($rawSql === false) {
-                    $errors[] = 'Failed to read database/jewelry_db.sql.';
-                } else {
-                    $rawSql = str_replace("'0000-00-00 00:00:00'", "'2020-11-12 00:00:00'", $rawSql);
-                    $statements = parse_sql_statements($rawSql);
-
-                    $serverConn->query("SET FOREIGN_KEY_CHECKS = 0");
-                    $serverConn->query("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
-
-                    if ($cleanReimport) {
-                        foreach ($expectedTables as $tbl) {
-                            $serverConn->query("DROP TABLE IF EXISTS `" . $serverConn->real_escape_string($tbl) . "`");
-                        }
-                    }
-
-                    foreach ($statements as $idx => $stmt) {
-                        $upper = strtoupper(ltrim($stmt));
-                        if ($upper === 'START TRANSACTION' || $upper === 'COMMIT') {
-                            $skipped++;
-                            continue;
-                        }
-                        if (stripos($upper, 'CREATE TABLE `') === 0 && !$cleanReimport) {
-                            $stmt = preg_replace('/^CREATE TABLE `/i', 'CREATE TABLE IF NOT EXISTS `', $stmt, 1);
-                        }
-
-                        $ok = @$serverConn->query($stmt);
-                        if ($ok) {
-                            $executed++;
-                        } else {
-                            if (!$cleanReimport && in_array($serverConn->errno, [1062, 1068, 1050], true)) {
-                                $skipped++;
-                            } else {
-                                $errors[] = "Statement #" . ($idx + 1) . " failed ({$serverConn->errno}): " . $serverConn->error;
-                            }
-                        }
-                    }
-
-                    $serverConn->query("SET FOREIGN_KEY_CHECKS = 1");
-                }
-            }
+            $res = import_jewelry_schema($serverConn, $sqlFilePath, $cleanReimport);
+            $executed = $res['executed'];
+            $skipped = $res['skipped'];
+            $errors = array_merge($errors, $res['errors']);
         }
     }
 

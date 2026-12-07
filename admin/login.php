@@ -2,6 +2,8 @@
 ob_start();
 session_start();
 include('./db_connect.php');
+require_once(__DIR__ . '/../database/importer.php');
+ensure_jewelry_schema_initialized($conn);
 if(isset($_SESSION['login_id'])){
   header("Location: index.php?page=home");
   exit;

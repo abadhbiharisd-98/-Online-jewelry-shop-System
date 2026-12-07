@@ -1,10 +1,14 @@
-<?php include('admin/db_connect.php') ?>
+<?php
+include('admin/db_connect.php');
+require_once('database/importer.php');
+ensure_jewelry_schema_initialized($conn);
+?>
 <div class="col-lg-12">
   <div class="row">
     <div class="col-md-3">
       <div class="card card-outline card-primary">
         <div class="card-header">
-            <h3 class="card-title">Cateogories</h3>
+            <h3 class="card-title">Categories</h3>
 
             <div class="card-tools">
              <!--  <button type="button" class="btn btn-tool" data-card-widget="card-refresh" data-source="widgets.html" data-source-selector="#card-refresh-content">
@@ -54,7 +58,17 @@
           <div class="row">
               <?php
                 $products = db_safe_query($conn, "SELECT * FROM products order by rand()");
-                if(!$products || !($products instanceof mysqli_result)):
+                if(!$conn || !($conn instanceof mysqli)):
+              ?>
+                <div class="col-12 mt-3">
+                  <div class="alert alert-danger">
+                    <strong>Database connection pending:</strong> <?php echo htmlspecialchars($dbInstance->getLastError() ?: 'Could not connect to MySQL.'); ?>
+                    <br><small>Host: <code><?php echo htmlspecialchars($dbInstance->getHost()); ?></code> | Port: <code><?php echo (int)$dbInstance->getPort(); ?></code> | DB: <code><?php echo htmlspecialchars($dbInstance->getDatabase()); ?></code></small>
+                    <div class="mt-2"><a href="db_setup.php" class="btn btn-sm btn-primary">Open DB Setup &amp; Diagnostics</a></div>
+                  </div>
+                </div>
+              <?php
+                elseif(!$products || !($products instanceof mysqli_result)):
               ?>
                 <div class="col-12 mt-3">
                   <div class="alert alert-warning">
