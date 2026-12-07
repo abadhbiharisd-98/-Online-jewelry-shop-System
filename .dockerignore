@@ -1,0 +1,7 @@
+.git
+.gitignore
+jewelry/
+*.original
+README.md
+README.md.original
+render.yaml
