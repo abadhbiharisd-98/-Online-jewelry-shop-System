@@ -26,6 +26,7 @@ class DatabaseConnection {
     private bool $useSsl;
     private ?mysqli $connection = null;
     private ?string $lastError = null;
+    private int $lastErrno = 0;
 
     public function __construct() {
         $databaseUrl = getenv('DATABASE_URL') ?: getenv('MYSQL_URL');
@@ -123,9 +124,57 @@ class DatabaseConnection {
             $con->set_charset('utf8mb4');
             $this->connection = $con;
         } else {
+            $this->lastErrno = mysqli_connect_errno();
             $this->lastError = mysqli_connect_error() ?: 'Failed to connect to MySQL database.';
             $this->connection = null;
         }
+    }
+
+    public function connectWithoutDatabase(): ?mysqli {
+        $con = mysqli_init();
+        if (!$con) {
+            return null;
+        }
+        $con->options(MYSQLI_OPT_CONNECT_TIMEOUT, 10);
+        if ($this->useSsl) {
+            $con->ssl_set(null, null, null, null, null);
+            if (defined('MYSQLI_OPT_SSL_VERIFY_SERVER_CERT')) {
+                $con->options(MYSQLI_OPT_SSL_VERIFY_SERVER_CERT, false);
+            }
+            $connected = @$con->real_connect(
+                $this->host,
+                $this->username,
+                $this->password,
+                null,
+                $this->port,
+                null,
+                MYSQLI_CLIENT_SSL
+            );
+            if (!$connected && ($this->host === 'localhost' || $this->host === '127.0.0.1')) {
+                $connected = @$con->real_connect(
+                    $this->host,
+                    $this->username,
+                    $this->password,
+                    null,
+                    $this->port
+                );
+            }
+        } else {
+            $connected = @$con->real_connect(
+                $this->host,
+                $this->username,
+                $this->password,
+                null,
+                $this->port
+            );
+        }
+        if ($connected) {
+            $con->set_charset('utf8mb4');
+            return $con;
+        }
+        $this->lastErrno = mysqli_connect_errno();
+        $this->lastError = mysqli_connect_error() ?: $this->lastError;
+        return null;
     }
 
     public function getConnection(): ?mysqli {
@@ -134,6 +183,10 @@ class DatabaseConnection {
 
     public function getLastError(): ?string {
         return $this->lastError;
+    }
+
+    public function getLastErrno(): int {
+        return $this->lastErrno;
     }
 
     public function isConnected(): bool {

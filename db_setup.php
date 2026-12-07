@@ -1,7 +1,7 @@
 <?php
 /**
  * 1-Click Aiven Cloud MySQL Database Importer & Health Check Tool
- * For Online Jewelry Shop System
+ * Supports creating a separate database (e.g. jewelry_db alongside defaultdb) + 1-click schema import.
  */
 
 ob_start();
@@ -64,7 +64,6 @@ function parse_sql_statements(string $sql): array {
         }
 
         if ($ch === "'" && !$inDoubleQuote) {
-            // Check backslash escape
             $bsCount = 0;
             for ($j = $i - 1; $j >= 0 && $sql[$j] === '\\'; $j--) {
                 $bsCount++;
@@ -104,6 +103,24 @@ function parse_sql_statements(string $sql): array {
     }
 
     return $statements;
+}
+
+function get_server_databases(?mysqli $serverConn): array {
+    $dbs = [];
+    if (!$serverConn || !($serverConn instanceof mysqli)) {
+        return $dbs;
+    }
+    $res = db_safe_query($serverConn, "SHOW DATABASES");
+    $skip = ['information_schema', 'mysql', 'performance_schema', 'sys'];
+    if ($res && $res instanceof mysqli_result) {
+        while ($row = $res->fetch_array(MYSQLI_NUM)) {
+            $name = $row[0];
+            if (!in_array(strtolower($name), $skip, true)) {
+                $dbs[] = $name;
+            }
+        }
+    }
+    return $dbs;
 }
 
 function get_db_inspection(?mysqli $conn, array $expectedTables): array {
@@ -157,63 +174,99 @@ function get_db_inspection(?mysqli $conn, array $expectedTables): array {
     return $info;
 }
 
-$importResult = null;
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'import_db') {
+$configuredDb = $dbInstance->getDatabase();
+$activeDb = $configuredDb;
+$serverConn = $conn ?: $dbInstance->connectWithoutDatabase();
+$serverReachable = ($serverConn instanceof mysqli);
+
+$actionResult = null;
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    $postAction = $_POST['action'];
+    $targetDb = trim((string)($_POST['target_db'] ?? $configuredDb));
     $cleanReimport = isset($_POST['clean_reimport']) && $_POST['clean_reimport'] === '1';
     $executed = 0;
     $skipped = 0;
     $errors = [];
+    $createdDbMsg = null;
 
-    if (!$conn || !($conn instanceof mysqli)) {
-        $errors[] = 'Cannot import: Database connection failed (' . ($dbInstance->getLastError() ?: 'Unknown error') . ').';
-    } elseif (!$sqlExists) {
-        $errors[] = 'SQL dump file not found at database/jewelry_db.sql.';
+    if (!preg_match('/^[a-zA-Z0-9_]{1,64}$/', $targetDb)) {
+        $errors[] = 'Invalid database name. Use only letters, numbers, and underscores (max 64 chars).';
+    } elseif (!$serverReachable) {
+        $errors[] = 'Cannot connect to MySQL server: ' . ($dbInstance->getLastError() ?: 'Unknown error');
     } else {
-        $rawSql = file_get_contents($sqlFilePath);
-        if ($rawSql === false) {
-            $errors[] = 'Failed to read database/jewelry_db.sql.';
-        } else {
-            // Normalize zero dates for MySQL 8.x strict mode
-            $rawSql = str_replace("'0000-00-00 00:00:00'", "'2020-11-12 00:00:00'", $rawSql);
-            $statements = parse_sql_statements($rawSql);
-
-            $conn->query("SET FOREIGN_KEY_CHECKS = 0");
-            $conn->query("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
-
-            if ($cleanReimport) {
-                foreach ($expectedTables as $tbl) {
-                    $conn->query("DROP TABLE IF EXISTS `" . $conn->real_escape_string($tbl) . "`");
-                }
-            }
-
-            foreach ($statements as $idx => $stmt) {
-                $upper = strtoupper(ltrim($stmt));
-                if ($upper === 'START TRANSACTION' || $upper === 'COMMIT') {
-                    $skipped++;
-                    continue;
-                }
-                if (stripos($upper, 'CREATE TABLE `') === 0 && !$cleanReimport) {
-                    $stmt = preg_replace('/^CREATE TABLE `/i', 'CREATE TABLE IF NOT EXISTS `', $stmt, 1);
-                }
-
-                $ok = @$conn->query($stmt);
-                if ($ok) {
-                    $executed++;
+        // Step A: Create database if requested or if importing into a not-yet-created DB
+        if ($postAction === 'create_db' || $postAction === 'create_and_import' || $postAction === 'import_db') {
+            $safeDb = $serverConn->real_escape_string($targetDb);
+            $createOk = @$serverConn->query("CREATE DATABASE IF NOT EXISTS `{$safeDb}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            if (!$createOk) {
+                $errors[] = "Failed to create database '{$targetDb}': " . $serverConn->error;
+            } else {
+                $createdDbMsg = "Database '{$targetDb}' is ready on Aiven MySQL.";
+                if (!@$serverConn->select_db($targetDb)) {
+                    $errors[] = "Could not select database '{$targetDb}': " . $serverConn->error;
                 } else {
-                    // Ignore duplicate entry or duplicate PK when not clean re-importing
-                    if (!$cleanReimport && in_array($conn->errno, [1062, 1068, 1050], true)) {
-                        $skipped++;
-                    } else {
-                        $errors[] = "Statement #" . ($idx + 1) . " failed ({$conn->errno}): " . $conn->error;
+                    $activeDb = $targetDb;
+                    if ($targetDb === $configuredDb) {
+                        $conn = $serverConn;
                     }
                 }
             }
+        }
 
-            $conn->query("SET FOREIGN_KEY_CHECKS = 1");
+        // Step B: Import schema if requested
+        if (count($errors) === 0 && ($postAction === 'import_db' || $postAction === 'create_and_import')) {
+            if (!$sqlExists) {
+                $errors[] = 'SQL dump file not found at database/jewelry_db.sql.';
+            } else {
+                $rawSql = file_get_contents($sqlFilePath);
+                if ($rawSql === false) {
+                    $errors[] = 'Failed to read database/jewelry_db.sql.';
+                } else {
+                    $rawSql = str_replace("'0000-00-00 00:00:00'", "'2020-11-12 00:00:00'", $rawSql);
+                    $statements = parse_sql_statements($rawSql);
+
+                    $serverConn->query("SET FOREIGN_KEY_CHECKS = 0");
+                    $serverConn->query("SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'");
+
+                    if ($cleanReimport) {
+                        foreach ($expectedTables as $tbl) {
+                            $serverConn->query("DROP TABLE IF EXISTS `" . $serverConn->real_escape_string($tbl) . "`");
+                        }
+                    }
+
+                    foreach ($statements as $idx => $stmt) {
+                        $upper = strtoupper(ltrim($stmt));
+                        if ($upper === 'START TRANSACTION' || $upper === 'COMMIT') {
+                            $skipped++;
+                            continue;
+                        }
+                        if (stripos($upper, 'CREATE TABLE `') === 0 && !$cleanReimport) {
+                            $stmt = preg_replace('/^CREATE TABLE `/i', 'CREATE TABLE IF NOT EXISTS `', $stmt, 1);
+                        }
+
+                        $ok = @$serverConn->query($stmt);
+                        if ($ok) {
+                            $executed++;
+                        } else {
+                            if (!$cleanReimport && in_array($serverConn->errno, [1062, 1068, 1050], true)) {
+                                $skipped++;
+                            } else {
+                                $errors[] = "Statement #" . ($idx + 1) . " failed ({$serverConn->errno}): " . $serverConn->error;
+                            }
+                        }
+                    }
+
+                    $serverConn->query("SET FOREIGN_KEY_CHECKS = 1");
+                }
+            }
         }
     }
 
-    $importResult = [
+    $actionResult = [
+        'action' => $postAction,
+        'target_db' => $targetDb,
+        'created_msg' => $createdDbMsg,
         'success' => count($errors) === 0,
         'executed' => $executed,
         'skipped' => $skipped,
@@ -221,8 +274,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     ];
 }
 
-$isConnected = isset($dbInstance) && $dbInstance->isConnected();
-$inspection = get_db_inspection($conn, $expectedTables);
+$isDbConnected = ($conn instanceof mysqli && @mysqli_ping($conn));
+$existingDbs = get_server_databases($serverConn);
+$inspectionConn = ($actionResult && $actionResult['success'] && $serverReachable) ? $serverConn : $conn;
+$inspection = get_db_inspection($inspectionConn, $expectedTables);
+$serverVersion = $serverReachable ? $serverConn->server_info : null;
+$sslCipher = $inspection['ssl_cipher'];
+if (!$sslCipher && $serverReachable) {
+    $sslRes = db_safe_query($serverConn, "SHOW STATUS LIKE 'Ssl_cipher'");
+    if ($sslRes && $sslRes instanceof mysqli_result && $sslRes->num_rows > 0) {
+        $sslRow = $sslRes->fetch_assoc();
+        $sslCipher = $sslRow['Value'] ?? null;
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -239,7 +303,7 @@ $inspection = get_db_inspection($conn, $expectedTables);
             padding: 32px 16px;
         }
         .setup-container {
-            max-width: 920px;
+            max-width: 960px;
             margin: 0 auto;
         }
         .status-pill {
@@ -259,11 +323,13 @@ $inspection = get_db_inspection($conn, $expectedTables);
         <div class="card-header bg-primary text-white d-flex justify-content-between align-items-center flex-wrap">
             <div>
                 <h4 class="mb-0"><i class="fas fa-gem mr-2"></i>Online Jewelry Shop — Aiven DB Setup</h4>
-                <small class="text-light">1-Click Aiven Cloud MySQL SSL Connection &amp; Schema Importer</small>
+                <small class="text-light">Create Separate Aiven Database &amp; 1-Click Schema Importer</small>
             </div>
             <div>
-                <?php if ($isConnected): ?>
-                    <span class="status-pill bg-success text-white"><i class="fas fa-check-circle"></i> Aiven MySQL Connected</span>
+                <?php if ($isDbConnected): ?>
+                    <span class="status-pill bg-success text-white"><i class="fas fa-check-circle"></i> DB Connected (<?php echo htmlspecialchars($configuredDb); ?>)</span>
+                <?php elseif ($serverReachable): ?>
+                    <span class="status-pill bg-warning text-dark"><i class="fas fa-server"></i> Server Ready (Create DB Below)</span>
                 <?php else: ?>
                     <span class="status-pill bg-danger text-white"><i class="fas fa-times-circle"></i> Connection Failed</span>
                 <?php endif; ?>
@@ -271,21 +337,29 @@ $inspection = get_db_inspection($conn, $expectedTables);
         </div>
 
         <div class="card-body">
-            <?php if ($importResult !== null): ?>
-                <?php if ($importResult['success']): ?>
+            <?php if ($actionResult !== null): ?>
+                <?php if ($actionResult['success']): ?>
                     <div class="alert alert-success">
-                        <h5><i class="fas fa-check-circle mr-1"></i> Database Import Successful!</h5>
-                        <p class="mb-1">Executed <strong><?php echo $importResult['executed']; ?></strong> SQL statements (Skipped: <?php echo $importResult['skipped']; ?>).</p>
+                        <h5><i class="fas fa-check-circle mr-1"></i> Success!</h5>
+                        <?php if ($actionResult['created_msg']): ?>
+                            <p class="mb-1"><?php echo htmlspecialchars($actionResult['created_msg']); ?></p>
+                        <?php endif; ?>
+                        <?php if ($actionResult['action'] !== 'create_db'): ?>
+                            <p class="mb-1">Executed <strong><?php echo $actionResult['executed']; ?></strong> SQL statements into <code><?php echo htmlspecialchars($actionResult['target_db']); ?></code> (Skipped: <?php echo $actionResult['skipped']; ?>).</p>
+                        <?php endif; ?>
                         <?php if ($inspection['admin_exists']): ?>
-                            <p class="mb-0">Admin user verified: <strong><?php echo htmlspecialchars((string)$inspection['admin_email']); ?></strong> (Default password: <code>admin123</code>)</p>
+                            <p class="mb-1">Admin user verified: <strong><?php echo htmlspecialchars((string)$inspection['admin_email']); ?></strong> (Default password: <code>admin123</code>)</p>
+                        <?php endif; ?>
+                        <?php if ($actionResult['target_db'] !== $configuredDb): ?>
+                            <hr>
+                            <p class="mb-0 text-dark"><strong>Important:</strong> You imported into <code><?php echo htmlspecialchars($actionResult['target_db']); ?></code>, while Render's <code>DB_NAME</code> is currently <code><?php echo htmlspecialchars($configuredDb); ?></code>. Update Render's <code>DB_NAME</code> environment variable to <code><?php echo htmlspecialchars($actionResult['target_db']); ?></code> so the live app uses this new database.</p>
                         <?php endif; ?>
                     </div>
                 <?php else: ?>
                     <div class="alert alert-danger">
-                        <h5><i class="fas fa-exclamation-triangle mr-1"></i> Import Completed With Errors</h5>
-                        <p class="mb-1">Executed: <?php echo $importResult['executed']; ?> | Errors: <?php echo count($importResult['errors']); ?></p>
+                        <h5><i class="fas fa-exclamation-triangle mr-1"></i> Operation Failed / Completed With Errors</h5>
                         <ul class="mb-0 pl-3">
-                            <?php foreach (array_slice($importResult['errors'], 0, 10) as $err): ?>
+                            <?php foreach (array_slice($actionResult['errors'], 0, 10) as $err): ?>
                                 <li><small><?php echo htmlspecialchars($err); ?></small></li>
                             <?php endforeach; ?>
                         </ul>
@@ -296,7 +370,7 @@ $inspection = get_db_inspection($conn, $expectedTables);
             <div class="row">
                 <div class="col-md-6 mb-3">
                     <div class="card h-100 border">
-                        <div class="card-header bg-light"><strong><i class="fas fa-server mr-1"></i> Connection &amp; Health Check</strong></div>
+                        <div class="card-header bg-light"><strong><i class="fas fa-server mr-1"></i> Aiven Server &amp; SSL Health Check</strong></div>
                         <div class="card-body p-0">
                             <table class="table table-sm mb-0">
                                 <tr>
@@ -308,12 +382,25 @@ $inspection = get_db_inspection($conn, $expectedTables);
                                     <td><code><?php echo (int)$dbInstance->getPort(); ?></code></td>
                                 </tr>
                                 <tr>
-                                    <th>DB Name</th>
-                                    <td><code><?php echo htmlspecialchars($dbInstance->getDatabase()); ?></code></td>
+                                    <th>Configured DB_NAME</th>
+                                    <td>
+                                        <code><?php echo htmlspecialchars($configuredDb); ?></code>
+                                        <?php if ($serverReachable && !in_array($configuredDb, $existingDbs, true)): ?>
+                                            <span class="badge badge-warning ml-1">Not created yet</span>
+                                        <?php endif; ?>
+                                    </td>
                                 </tr>
                                 <tr>
-                                    <th>DB User</th>
-                                    <td><code><?php echo htmlspecialchars($dbInstance->getUser()); ?></code></td>
+                                    <th>Existing Databases</th>
+                                    <td>
+                                        <?php if (count($existingDbs) > 0): ?>
+                                            <?php foreach ($existingDbs as $d): ?>
+                                                <span class="badge <?php echo $d === $configuredDb ? 'badge-success' : 'badge-secondary'; ?> mr-1"><?php echo htmlspecialchars($d); ?></span>
+                                            <?php endforeach; ?>
+                                        <?php else: ?>
+                                            <span class="text-muted">N/A</span>
+                                        <?php endif; ?>
+                                    </td>
                                 </tr>
                                 <tr>
                                     <th>SSL Mode</th>
@@ -327,11 +414,11 @@ $inspection = get_db_inspection($conn, $expectedTables);
                                 </tr>
                                 <tr>
                                     <th>SSL Cipher</th>
-                                    <td><code><?php echo htmlspecialchars($inspection['ssl_cipher'] ?: 'N/A'); ?></code></td>
+                                    <td><code><?php echo htmlspecialchars($sslCipher ?: 'N/A'); ?></code></td>
                                 </tr>
                                 <tr>
                                     <th>MySQL Version</th>
-                                    <td><code><?php echo htmlspecialchars($inspection['server_version'] ?: 'Not connected'); ?></code></td>
+                                    <td><code><?php echo htmlspecialchars($serverVersion ?: 'Not connected'); ?></code></td>
                                 </tr>
                                 <tr>
                                     <th>SQL Dump</th>
@@ -350,22 +437,28 @@ $inspection = get_db_inspection($conn, $expectedTables);
 
                 <div class="col-md-6 mb-3">
                     <div class="card h-100 border">
-                        <div class="card-header bg-light"><strong><i class="fas fa-table mr-1"></i> Tables &amp; Admin Verification</strong></div>
+                        <div class="card-header bg-light"><strong><i class="fas fa-table mr-1"></i> Tables &amp; Admin Verification (<?php echo htmlspecialchars($activeDb); ?>)</strong></div>
                         <div class="card-body">
-                            <?php if (!$isConnected): ?>
+                            <?php if (!$serverReachable): ?>
                                 <div class="alert alert-danger mb-0">
-                                    <strong>Connection Error:</strong><br>
+                                    <strong>Server Connection Error:</strong><br>
                                     <?php echo htmlspecialchars($dbInstance->getLastError() ?: 'Could not connect to MySQL.'); ?>
                                     <hr>
-                                    <small>Check Render environment variables: <code>DB_SERVER</code>, <code>DB_PORT</code>, <code>DB_USERNAME</code>, <code>DB_PASSWORD</code>, <code>DB_NAME</code>, <code>DB_SSL=true</code>.</small>
+                                    <small>Check Render env vars: <code>DB_SERVER</code>, <code>DB_PORT</code>, <code>DB_USERNAME</code>, <code>DB_PASSWORD</code>, <code>DB_NAME</code>, <code>DB_SSL=true</code>.</small>
+                                </div>
+                            <?php elseif (!$isDbConnected && (!$actionResult || !$actionResult['success'])): ?>
+                                <div class="alert alert-warning mb-0">
+                                    <strong>Separate Database Not Created Yet:</strong><br>
+                                    Aiven MySQL server connected hai, lekin database <code><?php echo htmlspecialchars($configuredDb); ?></code> abhi create nahi hua hai.<br><br>
+                                    Neeche target database name (jaise <code>jewelry_db</code>) enter karke <strong>Create Database &amp; Import Now</strong> par click karein — <code>defaultdb</code> bilkul untouched rahega!
                                 </div>
                             <?php else: ?>
                                 <?php if (count($inspection['tables']) === 0): ?>
                                     <div class="alert alert-warning">
-                                        Database is connected, but <strong>0 tables</strong> exist yet. Click <strong>Import Database Now</strong> below.
+                                        Database <code><?php echo htmlspecialchars($activeDb); ?></code> ready hai, lekin abhi <strong>0 tables</strong> hain. Neeche <strong>Create Database &amp; Import Now</strong> click karein.
                                     </div>
                                 <?php else: ?>
-                                    <div class="table-responsive" style="max-height: 220px; overflow-y: auto;">
+                                    <div class="table-responsive" style="max-height: 210px; overflow-y: auto;">
                                         <table class="table table-sm table-bordered mb-2">
                                             <thead class="thead-light">
                                                 <tr>
@@ -403,19 +496,33 @@ $inspection = get_db_inspection($conn, $expectedTables);
             </div>
 
             <div class="card border mt-2">
-                <div class="card-body d-flex justify-content-between align-items-center flex-wrap gap-2">
-                    <form method="POST" class="mb-2 mb-md-0 d-flex align-items-center flex-wrap">
-                        <input type="hidden" name="action" value="import_db">
-                        <div class="custom-control custom-checkbox mr-3 mb-2 mb-sm-0">
-                            <input type="checkbox" class="custom-control-input" id="cleanReimport" name="clean_reimport" value="1">
-                            <label class="custom-control-label" for="cleanReimport">Clean Re-import (Drop existing tables first)</label>
+                <div class="card-header bg-light">
+                    <strong><i class="fas fa-plus-circle mr-1"></i> Create New Separate Database &amp; 1-Click Import</strong>
+                </div>
+                <div class="card-body">
+                    <form method="POST">
+                        <div class="form-row align-items-end">
+                            <div class="col-md-4 mb-2">
+                                <label for="target_db" class="small font-weight-bold mb-1">Database Name (Separate from defaultdb)</label>
+                                <input type="text" class="form-control" id="target_db" name="target_db" value="<?php echo htmlspecialchars($configuredDb === 'defaultdb' ? 'jewelry_db' : $configuredDb); ?>" pattern="[a-zA-Z0-9_]{1,64}" required>
+                            </div>
+                            <div class="col-md-4 mb-2">
+                                <div class="custom-control custom-checkbox mt-2">
+                                    <input type="checkbox" class="custom-control-input" id="cleanReimport" name="clean_reimport" value="1">
+                                    <label class="custom-control-label" for="cleanReimport">Clean Re-import (Drop tables first)</label>
+                                </div>
+                            </div>
+                            <div class="col-md-4 mb-2 text-md-right">
+                                <button type="submit" name="action" value="create_and_import" class="btn btn-primary btn-block" <?php echo (!$serverReachable || !$sqlExists) ? 'disabled' : ''; ?>>
+                                    <i class="fas fa-database mr-1"></i> Create Database &amp; Import Now
+                                </button>
+                            </div>
                         </div>
-                        <button type="submit" class="btn btn-primary" <?php echo (!$isConnected || !$sqlExists) ? 'disabled' : ''; ?>>
-                            <i class="fas fa-database mr-1"></i> Import Database Now (1-Click)
-                        </button>
+                        <small class="text-muted">Tip: Render Environment Variables me <code>DB_NAME</code> ki value isi database name (e.g. <code>jewelry_db</code>) ke barabar set karein.</small>
                     </form>
 
-                    <div class="d-flex flex-wrap">
+                    <hr>
+                    <div class="d-flex justify-content-end flex-wrap">
                         <a href="index.php" class="btn btn-outline-secondary mr-2 mb-1">
                             <i class="fas fa-store mr-1"></i> Storefront
                         </a>

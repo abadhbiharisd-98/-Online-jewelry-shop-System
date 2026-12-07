@@ -37,7 +37,7 @@ Set these environment variables in your Render Web Service (**Environment** tab)
 | `DB_PORT` | `26284` | Aiven MySQL custom 5-digit port |
 | `DB_USERNAME` | `avnadmin` | Aiven MySQL username |
 | `DB_PASSWORD` | `<your-aiven-password>` | Aiven MySQL password |
-| `DB_NAME` | `defaultdb` | Target Aiven database name |
+| `DB_NAME` | `jewelry_db` | Separate Aiven database name for this project (keeps `defaultdb` untouched) |
 | `DB_SSL` | `true` | Enforces `MYSQLI_CLIENT_SSL` handshake (`require_secure_transport=ON`) |
 | `BASE_URL` | `https://online-jewelry-shop-system.onrender.com` | Public HTTPS application URL |
 
@@ -64,7 +64,9 @@ Set these environment variables in your Render Web Service (**Environment** tab)
 
 ## Step-by-Step Deployment Guide
 
-1. **Create Aiven MySQL Service:** Copy your Host, Port, User, Password, and Database name (`defaultdb`).
+1. **Create / Use Aiven MySQL Service (Separate Database `jewelry_db`):**
+   - If your `defaultdb` is already used by another project, you do **not** need a new Aiven instance.
+   - Simply set `DB_NAME=jewelry_db` in Render Environment Variables — either create `jewelry_db` in **Aiven Console → Databases → Create database**, OR let `/db_setup.php` create `jewelry_db` automatically in 1-click!
 2. **Deploy on Render:**
    - Create a new **Web Service** (or **Blueprint** using `render.yaml`) connected to `https://github.com/abadhbiharisd-98/-Online-jewelry-shop-System` on branch `main`.
    - Runtime: **Docker** (`Dockerfile`).
